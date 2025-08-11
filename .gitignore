@@ -1,0 +1,4 @@
+# Ignore minio directory or files
+minio_data
+photos
+docker-compose.yml

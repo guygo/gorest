@@ -1,0 +1,159 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Delivery Simulation</title>
+    <link
+      rel="stylesheet"
+      href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
+    />
+    <style>
+      html,
+      body {
+        height: 100%;
+        margin: 0;
+      }
+      #map {
+        height: 100vh;
+        width: 100%;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="map"></div>
+    <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+    <script>
+      // ---- Global variables ----
+      const map = L.map("map").setView([32.08, 34.78], 13);
+      L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
+        maxZoom: 20,
+        attribution: "&copy; OpenStreetMap contributors",
+      }).addTo(map);
+
+      let waypoints = []; // current route waypoints [lat,lng]
+      let animMarker = null; // moving vehicle
+      let completedLine = null;
+      let remainingLine = null;
+      let animationInterval = null;
+
+      // ---- Utilities ----
+      function haversine(a, b) {
+        const R = 6371000,
+          toR = Math.PI / 180;
+        const dLat = (b[0] - a[0]) * toR,
+          dLon = (b[1] - a[1]) * toR;
+        const lat1 = a[0] * toR,
+          lat2 = b[0] * toR;
+        const h =
+          Math.sin(dLat / 2) ** 2 +
+          Math.cos(lat1) * Math.cos(lat2) * Math.sin(dLon / 2) ** 2;
+        return 2 * R * Math.asin(Math.sqrt(h));
+      }
+      function stepToward(a, b, dMeters) {
+        const dist = haversine(a, b);
+        if (dist === 0 || dMeters >= dist)
+          return { pt: b, remaining: dMeters - dist, reachedNext: true };
+        const f = dMeters / dist;
+        return {
+          pt: [a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f],
+          remaining: 0,
+          reachedNext: false,
+        };
+      }
+      async function GetCordsByaddr(address) {
+        const res = await fetch(
+          `/api/coords?address=${encodeURIComponent(address)}`
+        );
+        const data = await res.json();
+
+        return [parseFloat(data.lat), parseFloat(data.lng)];
+      }
+      // ---- Fetch order coords from server ----
+      async function fetchOrderCoords(id) {
+        const res = await fetch(`/api/order/${id}/coords`);
+        const data = await res.json();
+        if (!data.lat) throw new Error("No coords for order");
+        return [data.lat, data.lng];
+      }
+
+      // ---- Compute route via OSRM ----
+      async function computeRoute(points) {
+        const coordsForOSRM = points.map((p) => `${p[1]},${p[0]}`).join(";");
+        const url = `https://router.project-osrm.org/route/v1/driving/${coordsForOSRM}?overview=full&geometries=geojson`;
+        const r = await fetch(url);
+        const json = await r.json();
+        if (!json.routes || !json.routes.length)
+          throw new Error("No route returned");
+        return json.routes[0].geometry.coordinates.map((c) => [c[1], c[0]]); // [lat,lng]
+      }
+
+      // ---- Animate marker along route ----
+      function animateRoute(route) {
+        if (animationInterval) clearInterval(animationInterval);
+
+        if (animMarker) map.removeLayer(animMarker);
+        if (completedLine) map.removeLayer(completedLine);
+        if (remainingLine) map.removeLayer(remainingLine);
+
+        animMarker = L.marker(route[0]).addTo(map);
+        completedLine = L.polyline([route[0]], {
+          color: "#22c55e",
+          weight: 6,
+        }).addTo(map);
+        remainingLine = L.polyline(route, {
+          color: "#9ca3af",
+          weight: 6,
+        }).addTo(map);
+        map.fitBounds(L.polyline(route).getBounds(), { padding: [20, 20] });
+
+        let segIdx = 0;
+        animationInterval = setInterval(() => {
+          if (segIdx >= route.length - 1) {
+            clearInterval(animationInterval);
+            return;
+          }
+          const cur = animMarker.getLatLng();
+          const from = [cur.lat, cur.lng];
+          const to = route[segIdx + 1];
+          let { pt, remaining: rem, reachedNext } = stepToward(from, to, 25);
+          let idx = segIdx;
+          while (reachedNext && idx < route.length - 2 && rem > 0) {
+            const n2 = route[idx + 2];
+            const res = stepToward(route[idx + 1], n2, rem);
+            pt = res.pt;
+            rem = res.remaining;
+            reachedNext = res.reachedNext;
+            idx++;
+          }
+          segIdx = reachedNext ? idx + 1 : idx;
+          animMarker.setLatLng(pt);
+
+          const done = route.slice(0, segIdx + 1);
+          done[done.length - 1] = pt;
+          const remArr = [pt].concat(route.slice(segIdx + 1));
+          completedLine.setLatLngs(done);
+          remainingLine.setLatLngs(remArr);
+        }, 300);
+      }
+
+      // ---- Example: animate multiple orders ----
+      async function simulateOrders() {
+        const start = await GetCordsByaddr("tsur moshe Hapardes 4"); // fixed depot
+        let id = sessionStorage.getItem("lastOrderId");
+        const end = await fetchOrderCoords(id);
+        waypoints = [start, end];
+        const route = await computeRoute(waypoints);
+        animateRoute(route);
+        // wait for animation to finish before next order
+        await new Promise((resolve) =>
+          setTimeout(resolve, route.length * 300 + 500)
+        );
+      }
+
+      //console.log(await GetCordsByaddr("Tel-mond"));
+      // ---- Start simulation ----
+      simulateOrders(); // order IDs from DB
+    </script>
+  </body>
+</html>
